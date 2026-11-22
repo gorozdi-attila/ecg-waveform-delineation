@@ -22,8 +22,6 @@ DEFAULT_RCPARAMS: dict = {
     "legend.frameon": True,
     "legend.loc": "upper right",
     "lines.linewidth": 0.5,
-    "axes.spines.top": False,
-    "axes.spines.right": False,
     "axes.edgecolor": "black",
     "axes.linewidth": 0.8,
 }

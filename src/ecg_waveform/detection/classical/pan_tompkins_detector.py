@@ -1,10 +1,10 @@
 from dataclasses import dataclass
 
 import numpy as np
-from scipy.signal import find_peaks
+from scipy.signal import find_peaks, windows
 
 from ecg_waveform.core import ECGAnnotation, ECGSignal, Fiducials
-from ecg_waveform.signal.preprocessing import butterworth_filter
+from ecg_waveform.signal.preprocessing import butter_filter
 
 from ..base_detector import BasePQRSTDetector
 from ..registry import register_detector
@@ -24,7 +24,7 @@ class _Preprocessing:
 class PanTompkinsPlusPlusDetector(BasePQRSTDetector):
     low_cutoff: float = 5.0
     high_cutoff: float = 18.0
-    order: int = 4
+    order: int = 2
 
     smoothing_window_s: float = 0.06
     integration_window_s: float = 0.15
@@ -44,12 +44,14 @@ class PanTompkinsPlusPlusDetector(BasePQRSTDetector):
     threshold2_ratio: float = 0.4
     init_window_s: float = 2.0
 
+    refine_window_s: float = 0.075
+
     @property
     def supported_points(self) -> frozenset[Fiducials]:
         return frozenset({Fiducials.R_PEAK})
 
     def bandpass(self, signal: ECGSignal) -> ECGSignal:
-        return butterworth_filter(
+        return butter_filter(
             signal=signal,
             low_cutoff=self.low_cutoff,
             high_cutoff=self.high_cutoff,
@@ -58,14 +60,18 @@ class PanTompkinsPlusPlusDetector(BasePQRSTDetector):
 
     def derivative(self, signal: ECGSignal) -> ECGSignal:
         kernel = np.array([-1, -2, 0, 2, 1]) * (signal.sample_rate / 8)
-        return signal.with_sample(np.convolve(signal.sample, kernel, mode="same"))
+        return signal.with_sample(np.convolve(signal.sample, kernel[::-1], mode="same"))
 
     def square(self, signal: ECGSignal) -> ECGSignal:
         return signal.with_sample(np.square(signal.sample))
 
     def smooth(self, signal: ECGSignal) -> ECGSignal:
         n_samples = max(3, int(self.smoothing_window_s * signal.sample_rate))
-        window = np.ones(n_samples, dtype=float) / n_samples
+        if n_samples % 2 == 0:
+            n_samples += 1
+
+        window = windows.flattop(n_samples)
+        window = window / np.sum(window)
 
         return signal.with_sample(np.convolve(signal.sample, window, mode="same"))
 
@@ -90,98 +96,101 @@ class PanTompkinsPlusPlusDetector(BasePQRSTDetector):
             integrated=integrated,
         )
 
-    def _refine_r_peak(
-        self, signal: np.ndarray, sample_rate: int, candidate: int
-    ) -> int:
-        search_left = max(0, candidate - int(0.08 * sample_rate))
-        search_right = min(len(signal), candidate + int(0.12 * sample_rate))
-        segment = signal[search_left:search_right]
-
-        if len(segment) < 3:
-            return candidate
-
-        positive_peaks, _ = find_peaks(segment)
-        negative_peaks, _ = find_peaks(-segment)
-        candidate_peaks = np.concatenate([positive_peaks, negative_peaks])
-
-        if len(candidate_peaks) == 0:
-            return candidate
-
-        candidate_local = candidate - search_left
-        best_peak = None
-        best_score = -np.inf
-
-        for peak_idx in candidate_peaks:
-            amplitude = abs(segment[peak_idx])
-            distance = abs(peak_idx - candidate_local)
-            score = amplitude - 0.05 * distance
-
-            if score > best_score:
-                best_score = score
-                best_peak = peak_idx
-
-        return search_left + best_peak
-
-    def _mean_slope(self, signal: np.ndarray, sample_rate: int, index: int) -> float:
+    def _max_slope(self, signal: np.ndarray, sample_rate: int, index: int) -> float:
         window = max(1, int(self.slope_window_s * sample_rate))
         left = max(0, index - window)
         segment = signal[left : index + 1]
         if len(segment) < 2:
             return 0.0
-        return float(np.mean(np.abs(np.diff(segment))))
+        return float(np.max(np.abs(np.diff(segment))))
 
     def _mean_searchback(
         self,
-        integrated: np.ndarray,
-        qrs_peaks: list[int],
-        candidate_peaks: np.ndarray,
+        amplitudes: np.ndarray,
+        qrs_candidates: list[int],
         current_index: int,
     ) -> float:
-        recent_qrs_values = [float(integrated[p]) for p in qrs_peaks[-3:]]
-
-        following_values: list[float] = []
-        last_qrs = qrs_peaks[-1] if qrs_peaks else None
-        for peak in candidate_peaks[:current_index]:
-            if last_qrs is not None and peak <= last_qrs:
-                continue
-            following_values.append(float(integrated[peak]))
-            if len(following_values) >= 3:
-                break
-
-        values = recent_qrs_values + following_values
-        if not values:
+        preceding = amplitudes[qrs_candidates[-3:]]
+        following = amplitudes[current_index : current_index + 3]
+        values = np.concatenate([preceding, following])
+        if len(values) == 0:
             return 0.0
         return float(np.mean(values))
+
+    @staticmethod
+    def _searchback(
+        candidate_peaks: np.ndarray,
+        amplitudes: np.ndarray,
+        start: int,
+        stop: int,
+        threshold: float,
+    ) -> int | None:
+        first = int(np.searchsorted(candidate_peaks, start, side="right"))
+        last = int(np.searchsorted(candidate_peaks, stop, side="left"))
+        if last <= first:
+            return None
+
+        best = first + int(np.argmax(amplitudes[first:last]))
+        return best if amplitudes[best] > threshold else None
+
+    def _refine_r_peaks(
+        self,
+        bandpassed: np.ndarray,
+        sample_rate: int,
+        candidates: np.ndarray,
+    ) -> np.ndarray:
+        half_window = max(1, int(self.refine_window_s * sample_rate))
+
+        windows: list[tuple[int, int]] = []
+        for candidate in candidates:
+            left = max(0, int(candidate) - half_window)
+            right = min(len(bandpassed), int(candidate) + half_window)
+            windows.append((left, right))
+
+        valid = [(l, r) for l, r in windows if r > l]
+        polarity = 1.0
+        if valid:
+            maxima = np.median([bandpassed[l:r].max() for l, r in valid])
+            minima = np.median([bandpassed[l:r].min() for l, r in valid])
+            if abs(minima) > maxima:
+                polarity = -1.0
+
+        refined: list[int] = []
+        for candidate, (left, right) in zip(candidates, windows):
+            if right <= left:
+                refined.append(int(candidate))
+                continue
+            refined.append(left + int(np.argmax(polarity * bandpassed[left:right])))
+
+        return np.unique(np.array(refined, dtype=np.int64))
 
     def _detect_r_samples(
         self,
         bandpassed: np.ndarray,
         integrated: np.ndarray,
         sample_rate: int,
-        trace: dict[str, list] | None = None,
     ) -> np.ndarray:
-        refractory_period = int(self.refractory_period_s * sample_rate)
+        refractory_period = max(1, int(self.refractory_period_s * sample_rate))
         candidate_peaks, _ = find_peaks(integrated, distance=refractory_period)
 
         if len(candidate_peaks) == 0:
             return np.array([], dtype=np.int64)
 
-        init_samples = int(self.init_window_s * sample_rate)
-        init_segment = integrated[:init_samples] if init_samples > 0 else integrated
-        if len(init_segment) == 0:
-            init_segment = integrated
+        amplitudes = integrated[candidate_peaks]
+
+        init_samples = max(1, int(self.init_window_s * sample_rate))
+        init_segment = integrated[:init_samples]
 
         MAXF = float(np.max(init_segment))
         MEANF = float(np.mean(init_segment))
 
-        THR1 = MAXF / 3 if MAXF > 0 else 0.0
+        THR1 = MAXF / 3
         THR2 = 0.5 * MEANF
         SPKI = THR1
         NPKI = THR2
 
-        qrs_peaks: list[int] = []
+        qrs_candidates: list[int] = []
         rr_intervals: list[int] = []
-        last_qrs: int | None = None
 
         close_beat_samples = int(self.close_beat_period_s * sample_rate)
         searchback_gap_samples = int(self.searchback_gap_period_s * sample_rate)
@@ -190,110 +199,93 @@ class PanTompkinsPlusPlusDetector(BasePQRSTDetector):
         )
 
         for idx, peak in enumerate(candidate_peaks):
-            value = float(integrated[peak])
-            thr1_used = THR1
-            accept = False
-            accepted_location = peak
-            rule = 1
+            value = float(amplitudes[idx])
+            hits: list[tuple[int, int]] = []
 
+            last_qrs = (
+                int(candidate_peaks[qrs_candidates[-1]]) if qrs_candidates else None
+            )
+            recent_rr = rr_intervals[-self.rr_history_size :]
+            mean_rr = float(np.mean(recent_rr)) if recent_rr else None
+
+            accept = False
             if value > THR1:
                 accept = True
-                rule = 1
 
                 if (
-                    len(qrs_peaks) > self.min_beats_for_rr_check
+                    len(qrs_candidates) > self.min_beats_for_rr_check
                     and last_qrs is not None
+                    and mean_rr is not None
                 ):
-                    current_rr = peak - last_qrs
-                    recent_rr = rr_intervals[-self.rr_history_size :]
-                    mean_rr = np.mean(recent_rr) if recent_rr else current_rr
+                    current_rr = int(peak) - last_qrs
 
                     if current_rr < close_beat_samples or current_rr < 0.5 * mean_rr:
-                        curr_slope = self._mean_slope(bandpassed, sample_rate, peak)
-                        prev_slope = self._mean_slope(bandpassed, sample_rate, last_qrs)
-                        is_t_wave = curr_slope < self.slope_ratio_threshold * prev_slope
+                        curr_slope = self._max_slope(bandpassed, sample_rate, int(peak))
+                        prev_slope = self._max_slope(bandpassed, sample_rate, last_qrs)
+                        is_t_wave = (
+                            prev_slope > 0
+                            and curr_slope < self.slope_ratio_threshold * prev_slope
+                        )
                         accept = not is_t_wave
 
-            elif last_qrs is not None:
-                current_gap = peak - last_qrs
-                recent_rr = rr_intervals[-self.rr_history_size :]
-                mean_rr = float(np.mean(recent_rr)) if recent_rr else None
-
-                search_start = last_qrs + close_beat_samples
-                search_end = peak
-
-                if (
-                    search_end > search_start
-                    and mean_rr is not None
-                    and (
-                        current_gap > searchback_gap_samples
-                        or current_gap > self.searchback_gap_ratio * mean_rr
-                    )
-                ):
-                    window = integrated[search_start:search_end]
-                    MEANSB = self._mean_searchback(
-                        integrated, qrs_peaks, candidate_peaks, idx
-                    )
-                    THR3 = 0.5 * THR2 + 0.5 * MEANSB
-                    local_max = int(np.argmax(window))
-                    if window[local_max] > THR3:
-                        accept = True
-                        rule = 2
-                        accepted_location = search_start + local_max
-
-                elif (
-                    search_end > search_start
-                    and current_gap > weak_searchback_gap_samples
-                ):
-                    window = integrated[search_start:search_end]
-                    local_max = int(np.argmax(window))
-                    if window[local_max] > self.weak_searchback_threshold_ratio * THR2:
-                        accept = True
-                        rule = 2
-                        accepted_location = search_start + local_max
-
-            if (
-                accept
-                and qrs_peaks
-                and accepted_location - qrs_peaks[-1] < refractory_period
-            ):
-                accept = False
-
-            if trace is not None:
-                trace.setdefault("candidate", []).append(int(peak))
-                trace.setdefault("thr1", []).append(float(thr1_used))
-                trace.setdefault("accepted", []).append(bool(accept))
-                trace.setdefault("rule", []).append(rule)
-
             if accept:
-                refined = self._refine_r_peak(
-                    bandpassed, sample_rate, accepted_location
-                )
-
-                if rule == 1:
-                    SPKI = 0.125 * value + 0.875 * SPKI
-                else:
-                    SPKI = 0.75 * value + 0.25 * SPKI
+                hits.append((idx, 1))
+            else:
+                NPKI = 0.125 * value + 0.875 * NPKI
 
                 if last_qrs is not None:
-                    rr = refined - last_qrs
-                    if rr > 0:
-                        rr_intervals.append(rr)
-                        if len(rr_intervals) > self.rr_history_size:
-                            rr_intervals.pop(0)
+                    search_start = last_qrs + close_beat_samples
+                    current_gap = int(peak) - last_qrs
 
-                qrs_peaks.append(refined)
-                last_qrs = refined
-            else:
+                    if current_gap > searchback_gap_samples or (
+                        mean_rr is not None
+                        and current_gap > self.searchback_gap_ratio * mean_rr
+                    ):
+                        MEANSB = self._mean_searchback(amplitudes, qrs_candidates, idx)
+                        THR3 = 0.5 * THR2 + 0.5 * MEANSB
+                        hit = self._searchback(
+                            candidate_peaks, amplitudes, search_start, int(peak), THR3
+                        )
+                        if hit is not None:
+                            hits.append((hit, 2))
+
+                    last_hit = int(candidate_peaks[hits[-1][0]]) if hits else last_qrs
+                    if int(peak) - last_hit > weak_searchback_gap_samples:
+                        hit = self._searchback(
+                            candidate_peaks,
+                            amplitudes,
+                            last_hit + close_beat_samples,
+                            int(peak),
+                            self.weak_searchback_threshold_ratio * THR2,
+                        )
+                        if hit is not None:
+                            hits.append((hit, 2))
+
+            for hit_index, rule in hits:
+                hit_value = float(amplitudes[hit_index])
+
                 if rule == 1:
-                    NPKI = 0.125 * value + 0.875 * NPKI
+                    SPKI = 0.125 * hit_value + 0.875 * SPKI
                 else:
-                    NPKI = 0.75 * value + 0.25 * NPKI
+                    SPKI = 0.75 * hit_value + 0.25 * SPKI
+                    NPKI = 0.75 * hit_value + 0.25 * NPKI
+
+                if qrs_candidates:
+                    rr_intervals.append(
+                        int(candidate_peaks[hit_index])
+                        - int(candidate_peaks[qrs_candidates[-1]])
+                    )
+                    if len(rr_intervals) > self.rr_history_size:
+                        rr_intervals.pop(0)
+
+                qrs_candidates.append(hit_index)
 
             THR1 = NPKI + 0.25 * (SPKI - NPKI)
             THR2 = self.threshold2_ratio * THR1
 
-        return np.array(sorted(qrs_peaks), dtype=np.int64)
+        return self._refine_r_peaks(
+            bandpassed, sample_rate, candidate_peaks[sorted(set(qrs_candidates))]
+        )
 
     def detect(self, signal: ECGSignal) -> ECGAnnotation:
         preprocessed = self.preprocess(signal)

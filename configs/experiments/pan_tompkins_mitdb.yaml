@@ -1,39 +1,30 @@
 experiment:
-  name: pan_tompkins_mitdb
-  description: Pan-Tompkins evaluation on MIT-BIH.
+  name: mitdb_r_peak_comparison
+  description: Pan-Tompkins++ vs wavelet detector, R peaks
+  seed: 0
 
 dataset:
   name: mitdb
   annotation_extension: atr
+  mapper: mapper/annotation_labels.yaml
+  exclude_records: ["102", "104", "107", "217"]
+  leads: [MLII]
+
 
 preprocessing:
-  enabled: true
+  file: preprocessing/preprocessing_pipeline.yaml
 
-  steps:
-    - name: butterworth_filter
-      params:
-        low_cutoff: 0.5
-        high_cutoff: 40.0
-        order: 4
-
-    - name: z_score_normalize
-      params: {}
-
-detector:
-  name: pan_tompkins
-
-  params:
-    high_cutoff: 15.0
-    low_cutoff: 5.0
-    order: 4
-    window_size_s: 0.15
-    refractory_period_s: 0.2
+methods:
+  pan_tompkins_plus_plus:
+    stages:
+      - name: pan_tompkins_plus_plus
+        params: {low_cutoff: 5.0, high_cutoff: 18.0, order: 4}
+  wavelet:
+    stages: [wavelet]
 
 evaluation:
-  fiducials:
-    - R
-
-  tolerance_ms: 50.0
-
-output:
-  filename: pan_tompkins_mitdb.json
+  fiducials: [R_PEAK]
+  tolerance_ms: 50
+  restrict_to_annotated_region: true
+  skip_first_s: 0
+  bootstrap_samples: 1000

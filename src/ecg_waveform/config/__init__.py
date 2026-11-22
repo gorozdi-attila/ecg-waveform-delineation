@@ -8,7 +8,7 @@ from .paths import (
     FIGURES_DIR,
     PROJECT_ROOT,
     RESULTS_DIR,
-    TABELS_DIR,
+    TABLES_DIR,
     ensure_directories,
 )
 
@@ -18,7 +18,7 @@ __all__ = [
     "FIGURES_DIR",
     "PROJECT_ROOT",
     "RESULTS_DIR",
-    "TABELS_DIR",
+    "TABLES_DIR",
     "ensure_directories",
     "load_yaml",
     "save_yaml",

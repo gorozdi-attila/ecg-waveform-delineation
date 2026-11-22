@@ -1,0 +1,106 @@
+experiment:
+  name: ludb_delineation_comparison
+  description: 'PQRST delineation on the held-out LUDB test records: Martinez wavelet
+    delineator, windowed rule-based delineator and R-centred 1-D U-Net, each with
+    oracle and with detected R peaks, plus one hybrid assembled per fiducial group.
+
+    '
+  seed: 0
+dataset:
+  name: ludb
+  annotation_extension:
+    i: i
+    ii: ii
+    iii: iii
+    avr: avr
+    avl: avl
+    avf: avf
+    v1: v1
+    v2: v2
+    v3: v3
+    v4: v4
+    v5: v5
+    v6: v6
+  mapper: mapper/annotation_labels.yaml
+  split:
+    development: []
+    test:
+    - data/7
+    - data/55
+    - data/66
+    - data/72
+    - data/73
+    - data/91
+    - data/92
+    - data/93
+    - data/106
+    - data/112
+    - data/127
+    - data/132
+    - data/143
+    - data/153
+    - data/158
+    - data/160
+    - data/166
+    - data/169
+    - data/172
+    - data/180
+  evaluate_on: test
+preprocessing:
+  file: preprocessing/preprocessing_pipeline.yaml
+methods:
+  wavelet:
+    stages:
+    - wavelet
+  ptpp_windowed:
+    stages:
+    - pan_tompkins_plus_plus
+    - windowed
+  oracle_windowed:
+    stages:
+    - windowed
+    seeded:
+    - R_PEAK
+  oracle_cnn:
+    stages:
+    - name: cnn_window
+      params:
+        checkpoint: results/models/cnn_window_ludb.pt
+    seeded:
+    - R_PEAK
+  ptpp_cnn:
+    stages:
+    - pan_tompkins_plus_plus
+    - name: cnn_window
+      params:
+        checkpoint: results/models/cnn_window_ludb.pt
+  hybrid_qrs_windowed_pt_cnn:
+    assign:
+      R_PEAK: pan_tompkins_plus_plus
+      QRS: windowed
+      P:
+        name: cnn_window
+        params:
+          checkpoint: results/models/cnn_window_ludb.pt
+      T:
+        name: cnn_window
+        params:
+          checkpoint: results/models/cnn_window_ludb.pt
+evaluation:
+  fiducials:
+  - R_PEAK
+  - P_ONSET
+  - P_PEAK
+  - P_OFFSET
+  - QRS_ONSET
+  - QRS_OFFSET
+  - T_ONSET
+  - T_PEAK
+  - T_OFFSET
+  tolerance_ms: 50
+  restrict_to_annotated_region: true
+  skip_first_s: 0
+  bootstrap_samples: 1000
+  confidence: 0.95
+output:
+  save: true

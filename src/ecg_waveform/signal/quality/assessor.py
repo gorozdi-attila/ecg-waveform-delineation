@@ -19,7 +19,7 @@ class SignalQualityAssessor:
 
         return f"SignalQualityAssessor(criteria={[c.key for c in self.criteria]})"
 
-    def assess(self, signal: ECGSignal) -> QualityReport:
+    def __call__(self, signal: ECGSignal) -> QualityReport:
 
         values: dict[str, float] = {}
         levels: dict[str, Any] = {}

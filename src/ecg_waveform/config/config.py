@@ -36,7 +36,7 @@ def load_yaml(filename: str | Path) -> dict[str, Any]:
 
 def save_yaml(filename: str | Path, data: dict[str, Any]) -> None:
     path = Path(filename)
-    
+
     if not path.is_absolute():
         path = CONFIGS_DIR / path
 

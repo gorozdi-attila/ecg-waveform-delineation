@@ -10,7 +10,7 @@ from ecg_waveform.core import ECGAnnotation, ECGSignal, Fiducials
 from ..base_detector import BasePQRSTDetector
 from ..registry import register_detector
 
-_WORKING_RATE = 250
+_WORKING_RATE = 200
 _SCALES = (1, 2, 3, 4, 5)
 _LOWPASS = np.array([1.0, 3.0, 3.0, 1.0]) / 8.0
 _HIGHPASS = np.array([2.0, -2.0])
@@ -31,16 +31,16 @@ def _upsample_filter(taps: np.ndarray, factor: int) -> np.ndarray:
     return upsampled
 
 
-def _wavelet_transform(ecg: np.ndarray) -> dict[int, np.ndarray]:
+def _wavelet_transform(signal: np.ndarray) -> dict[int, np.ndarray]:
     pad = 2 ** (len(_SCALES) + 1)
-    approximation = np.pad(ecg, pad, mode="edge")
+    approximation = np.pad(signal, pad, mode="edge")
     coefficients: dict[int, np.ndarray] = {}
     for k in _SCALES:
         dilation = 2 ** (k - 1)
         detail = np.convolve(approximation, _upsample_filter(_HIGHPASS, dilation))
         approximation = np.convolve(approximation, _upsample_filter(_LOWPASS, dilation))
         start = pad + 2**k - 2
-        coefficients[k] = detail[start : start + len(ecg)]
+        coefficients[k] = detail[start : start + len(signal)]
     return coefficients
 
 
@@ -54,31 +54,43 @@ def _find_modulus_maxima(wavelet_coefficients: np.ndarray) -> np.ndarray:
     return np.flatnonzero(is_maximum) + 1
 
 
-def _moving_rms(values: np.ndarray, window: int) -> np.ndarray:
-    cumulative = np.concatenate(([0.0], np.cumsum(values**2)))
-    index = np.arange(len(values))
-    low = np.clip(index - window // 2, 0, len(values))
-    high = np.clip(index + window // 2 + 1, 0, len(values))
-    return np.sqrt((cumulative[high] - cumulative[low]) / (high - low))
+def _excerpt_rms(values: np.ndarray, excerpt: int) -> np.ndarray:
+    if excerpt <= 0:
+        raise ValueError("rms_excerpt_samples must be a positive integer")
+    if values.size == 0:
+        return np.empty(0, dtype=np.float64)
+    rms = np.empty(len(values), dtype=np.float64)
+    for start in range(0, len(values), excerpt):
+        segment = values[start : start + excerpt]
+        rms[start : start + excerpt] = np.sqrt(np.mean(segment**2))
+    return rms
+
+
+def _interval_rms(coefficients: np.ndarray, start: int, stop: int) -> float:
+    lo = min(max(int(start), 0), len(coefficients))
+    hi = min(max(int(stop), 0), len(coefficients))
+    if hi <= lo:
+        return 0.0
+    segment = coefficients[lo:hi]
+    return float(np.sqrt(np.mean(np.square(segment))))
 
 
 @dataclass
 class _Analysis:
     wavelet_coefficients: dict[int, np.ndarray]
     modulus_maxima: dict[int, np.ndarray]
-    local_rms: dict[int, np.ndarray]
+    excerpt_rms: dict[int, np.ndarray]
 
     @classmethod
-    def from_ecg(cls, ecg: np.ndarray, rms_window_s: float) -> "_Analysis":
-        coefficients = _wavelet_transform(ecg)
+    def from_signal(cls, signal: np.ndarray, rms_excerpt_samples: int) -> "_Analysis":
+        coefficients = _wavelet_transform(signal)
         return cls(
             wavelet_coefficients=coefficients,
             modulus_maxima={
                 k: _find_modulus_maxima(w) for k, w in coefficients.items()
             },
-            local_rms={
-                k: _moving_rms(w, _samples(rms_window_s))
-                for k, w in coefficients.items()
+            excerpt_rms={
+                k: _excerpt_rms(w, rms_excerpt_samples) for k, w in coefficients.items()
             },
         )
 
@@ -88,30 +100,38 @@ class _Analysis:
 
     def qrs_thresholds(self, scale_factor: float = 1.0) -> dict[int, np.ndarray]:
         return {
-            k: scale_factor * factor * self.local_rms[k]
+            k: scale_factor * factor * self.excerpt_rms[k]
             for k, factor in _QRS_RMS_FACTORS.items()
         }
 
     def qrs_threshold_at(self, scale: int, index: int) -> float:
-        return _QRS_RMS_FACTORS[scale] * float(self.local_rms[scale][index])
+        return _QRS_RMS_FACTORS[scale] * float(self.excerpt_rms[scale][index])
 
 
 def _zero_crossings(
     coefficients: np.ndarray, low: int, high: int, falling: bool
 ) -> list[tuple[int, float]]:
-    start = max(low, 0)
-    stop = min(high, len(coefficients) - 1)
+    start = max(int(low), 0)
+    stop = min(int(high), len(coefficients) - 1)
     if stop <= start:
         return []
-    values = coefficients[start : stop + 1].tolist()
-    crossings = []
-    for offset in range(stop - start):
-        a, b = values[offset], values[offset + 1]
-        hit = (a > 0 and b <= 0) if falling else (a < 0 and b >= 0)
-        if hit:
-            n = start + offset
-            crossings.append((n, n - 0.5 + a / (a - b)))
-    return crossings
+
+    left = coefficients[start:stop]
+    right = coefficients[start + 1 : stop + 1]
+    if falling:
+        mask = (left > 0) & (right <= 0)
+    else:
+        mask = (left < 0) & (right >= 0)
+
+    offsets = np.flatnonzero(mask)
+    if offsets.size == 0:
+        return []
+
+    a = left[offsets]
+    b = right[offsets]
+    indices = offsets + start
+    locations = indices - 0.5 + a / (a - b)
+    return list(zip(indices.tolist(), locations.tolist()))
 
 
 def _significant_crossings(
@@ -125,11 +145,10 @@ def _significant_crossings(
         if right == 0 or right >= len(maxima):
             continue
         left_max, right_max = maxima[right - 1], maxima[right]
-        if (
-            abs(coefficients[left_max])
-            >= analysis.qrs_threshold_at(scale, int(left_max))
-            and abs(coefficients[right_max])
-            >= analysis.qrs_threshold_at(scale, int(right_max))
+        if abs(coefficients[left_max]) >= analysis.qrs_threshold_at(
+            scale, int(left_max)
+        ) and abs(coefficients[right_max]) >= analysis.qrs_threshold_at(
+            scale, int(right_max)
         ):
             locations.append(location)
     return locations
@@ -172,15 +191,16 @@ def _link_maxima(
         radius = 2**scale + 2
         lo = int(np.searchsorted(maxima, current - radius, side="left"))
         hi = int(np.searchsorted(maxima, current + radius, side="right"))
-        near = [
-            int(p)
-            for p in maxima[lo:hi]
-            if np.sign(coefficients[scale][p]) == sign
-            and abs(coefficients[scale][p]) >= thresholds[scale][p]
-        ]
-        if near:
-            current = min(near, key=lambda p: abs(p - current))
-            line[scale] = current
+        candidates = maxima[lo:hi]
+        if candidates.size:
+            values = coefficients[scale][candidates]
+            valid = (np.sign(values) == sign) & (
+                np.abs(values) >= thresholds[scale][candidates]
+            )
+            near = candidates[valid]
+            if near.size:
+                current = int(near[np.argmin(np.abs(near - current))])
+                line[scale] = current
     return line
 
 
@@ -209,31 +229,39 @@ class _Beat:
 @register_detector("wavelet")
 @dataclass(repr=False, slots=True)
 class WaveletDetector(BasePQRSTDetector):
-    rms_window_s: float = 2.0
+    rms_excerpt_samples: int = 2**16
 
-    qrs_pair_max_s: float = 0.15  # max separation of the +/- maxima pair at 2^4
-    qrs_min_distance_s: float = 0.2  # redundant detection removal
-    qrs_min_scales: int = 3  # a maxima line must persist over >= 3 of 4 scales
+    qrs_pair_max_s: float = 0.15
+    qrs_min_distance_s: float = 0.2
+
+    enable_t_wave_rejection: bool = True
+    t_wave_rejection_min_delay_s: float = 0.20
+    t_wave_rejection_max_delay_s: float = 0.36
+    t_wave_rejection_strength_ratio: float = 0.35
+    qrs_min_scales: int = 3
     missed_beat_rr_ratio: float = 1.5
     missed_beat_threshold_scale: float = 0.5
-    qrs_wave_fraction: float = 0.1  # significance of extra maxima at 2^2 (Q/S waves)
+    qrs_pre_wave_fraction: float = 0.06
+    qrs_post_wave_fraction: float = 0.09
     qrs_chain_gap_s: float = 0.04
     qrs_boundary_search_s: float = 0.1
-    qrs_onset_fraction: float = 0.05
-    qrs_offset_fraction: float = 0.125
+    qrs_onset_fraction_positive: float = 0.05
+    qrs_onset_fraction_negative: float = 0.07
+    qrs_offset_fraction_positive: float = 0.125
+    qrs_offset_fraction_negative: float = 0.71
 
-    t_amplitude_fraction: float = 0.06
+    t_rms_factor: float = 0.25
     t_onset_fraction: float = 0.25
     t_offset_fraction: float = 0.4
     t_window_start_s: float = 0.1
     t_window_max_s: float = 0.5
     t_window_rr_fraction: float = 0.65
 
-    p_amplitude_fraction: float = 0.03
+    p_rms_factor: float = 0.02
     p_onset_fraction: float = 0.5
     p_offset_fraction: float = 0.5
-    p_window_start_s: float = 0.225  # before QRS onset
-    p_window_end_s: float = 0.04  # before QRS onset
+    p_window_start_s: float = 0.225
+    p_window_end_s: float = 0.04
 
     wave_pair_max_s: float = 0.25
     wave_chain_gap_s: float = 0.15
@@ -261,15 +289,19 @@ class WaveletDetector(BasePQRSTDetector):
 
     def detect(self, signal: ECGSignal) -> ECGAnnotation:
         original = np.asarray(signal.sample, dtype=np.float64)
+        if not np.all(np.isfinite(original)):
+            raise ValueError("signal.sample must contain only finite values")
+        if self.rms_excerpt_samples <= 0:
+            raise ValueError("rms_excerpt_samples must be positive")
         sample_rate = signal.sample_rate
         working = self._to_working_rate(original, sample_rate)
         if len(working) < _MIN_WORKING_SAMPLES:
             return ECGAnnotation.from_points({})
 
-        analysis = _Analysis.from_ecg(working, self.rms_window_s)
+        analysis = _Analysis.from_signal(working, self.rms_excerpt_samples)
         beats = self._detect_qrs_complexes(analysis)
         for beat in beats:
-            self._delineate_qrs(analysis, beat)
+            self._delineate_qrs_wave(analysis, beat)
         beats = [b for b in beats if b.qrs_onset < b.r < b.qrs_offset]
         for index, beat in enumerate(beats):
             self._delineate_t_wave(analysis, beats, index)
@@ -279,15 +311,18 @@ class WaveletDetector(BasePQRSTDetector):
         return self._build_annotation(original, beats, sample_rate / _WORKING_RATE)
 
     @staticmethod
-    def _to_working_rate(ecg: np.ndarray, sample_rate: int) -> np.ndarray:
+    def _to_working_rate(signal: np.ndarray, sample_rate: int) -> np.ndarray:
         if sample_rate == _WORKING_RATE:
-            return ecg
+            return signal
         divisor = gcd(_WORKING_RATE, sample_rate)
-        return resample_poly(ecg, _WORKING_RATE // divisor, sample_rate // divisor)
+        return resample_poly(
+            signal, _WORKING_RATE // divisor, sample_rate // divisor, padtype="line"
+        )
 
     def _detect_qrs_complexes(self, analysis: _Analysis) -> list[_Beat]:
         beats = self._qrs_candidates(analysis, 1.0, 0, analysis.n_samples)
         beats = self._merge_redundant(beats)
+        beats = self._reject_t_wave_candidates(beats)
 
         if len(beats) >= 2:
             median_rr = float(np.median(np.diff([b.r for b in beats])))
@@ -302,7 +337,29 @@ class WaveletDetector(BasePQRSTDetector):
                         int(right.r) - margin,
                     )
             beats = self._merge_redundant(beats + recovered)
+            beats = self._reject_t_wave_candidates(beats)
         return beats
+
+    def _reject_t_wave_candidates(self, beats: list[_Beat]) -> list[_Beat]:
+        if not self.enable_t_wave_rejection or len(beats) < 2:
+            return beats
+        min_delay = _samples(self.t_wave_rejection_min_delay_s)
+        max_delay = _samples(self.t_wave_rejection_max_delay_s)
+        ratio = float(self.t_wave_rejection_strength_ratio)
+        if min_delay < 0 or max_delay < min_delay or not 0.0 <= ratio <= 1.0:
+            raise ValueError("Invalid T-wave rejection parameters")
+
+        accepted: list[_Beat] = [beats[0]]
+        for candidate in beats[1:]:
+            previous = accepted[-1]
+            delay = candidate.r - previous.r
+            looks_like_t_wave = (
+                min_delay <= delay <= max_delay
+                and candidate.strength < ratio * previous.strength
+            )
+            if not looks_like_t_wave:
+                accepted.append(candidate)
+        return accepted
 
     def _qrs_candidates(
         self, analysis: _Analysis, threshold_scale: float, low: int, high: int
@@ -310,27 +367,23 @@ class WaveletDetector(BasePQRSTDetector):
         coefficients = analysis.wavelet_coefficients
         thresholds = analysis.qrs_thresholds(threshold_scale)
         maxima_4 = analysis.modulus_maxima[4]
-        coarse = [
-            int(p)
-            for p in maxima_4
-            if low <= p < high and abs(coefficients[4][p]) >= thresholds[4][p]
-        ]
+        lo = int(np.searchsorted(maxima_4, max(low, 0), side="left"))
+        hi = int(np.searchsorted(maxima_4, min(high, analysis.n_samples), side="left"))
+        candidates = maxima_4[lo:hi]
+        values = coefficients[4][candidates]
+        coarse = candidates[np.abs(values) >= thresholds[4][candidates]].tolist()
         pair_max = _samples(self.qrs_pair_max_s)
         beats: list[_Beat] = []
-        i = 0
-        while i < len(coarse) - 1:
+        for i in range(len(coarse) - 1):
             first, second = coarse[i], coarse[i + 1]
             opposite = np.sign(coefficients[4][first]) != np.sign(
                 coefficients[4][second]
             )
-            beat = None
-            if opposite and second - first <= pair_max:
-                beat = self._link_qrs_pair(analysis, first, second, thresholds)
+            if not opposite or second - first > pair_max:
+                continue
+            beat = self._link_qrs_pair(analysis, first, second, thresholds)
             if beat is not None:
                 beats.append(beat)
-                i += 2
-            else:
-                i += 1
         return beats
 
     def _link_qrs_pair(
@@ -359,6 +412,10 @@ class WaveletDetector(BasePQRSTDetector):
         )
 
     def _merge_redundant(self, beats: list[_Beat]) -> list[_Beat]:
+        if not beats:
+            return []
+        if self.qrs_min_distance_s < 0:
+            raise ValueError("qrs_min_distance_s must be non-negative")
         minimum_distance = _samples(self.qrs_min_distance_s)
         kept: list[_Beat] = []
         for beat in sorted(beats, key=lambda b: b.r):
@@ -369,7 +426,7 @@ class WaveletDetector(BasePQRSTDetector):
                 kept.append(beat)
         return kept
 
-    def _delineate_qrs(self, analysis: _Analysis, beat: _Beat) -> None:
+    def _delineate_qrs_wave(self, analysis: _Analysis, beat: _Beat) -> None:
         w2 = analysis.wavelet_coefficients[2]
         first_pair, last_pair = beat.pair
 
@@ -381,15 +438,25 @@ class WaveletDetector(BasePQRSTDetector):
             beat.r = min(fine, key=lambda c: abs(c - beat.r))
 
         reference = max(abs(w2[first_pair]), abs(w2[last_pair]))
-        first = self._outermost_maximum(analysis, first_pair, -1, reference)
-        last = self._outermost_maximum(analysis, last_pair, +1, reference)
+        first = self._outermost_maximum(
+            analysis, first_pair, -1, self.qrs_pre_wave_fraction * reference
+        )
+        last = self._outermost_maximum(
+            analysis, last_pair, +1, self.qrs_post_wave_fraction * reference
+        )
         limit = _samples(self.qrs_boundary_search_s)
-        beat.qrs_onset = _threshold_crossing(
-            w2, first, -1, self.qrs_onset_fraction, limit
+        onset_fraction = (
+            self.qrs_onset_fraction_positive
+            if w2[first] > 0
+            else self.qrs_onset_fraction_negative
         )
-        beat.qrs_offset = _threshold_crossing(
-            w2, last, +1, self.qrs_offset_fraction, limit
+        offset_fraction = (
+            self.qrs_offset_fraction_positive
+            if w2[last] > 0
+            else self.qrs_offset_fraction_negative
         )
+        beat.qrs_onset = _threshold_crossing(w2, first, -1, onset_fraction, limit)
+        beat.qrs_offset = _threshold_crossing(w2, last, +1, offset_fraction, limit)
 
         crossings = _significant_crossings(
             analysis,
@@ -404,7 +471,7 @@ class WaveletDetector(BasePQRSTDetector):
         beat.s = after[0] if after else None
 
     def _outermost_maximum(
-        self, analysis: _Analysis, start: int, direction: int, reference: float
+        self, analysis: _Analysis, start: int, direction: int, threshold: float
     ) -> int:
         w2 = analysis.wavelet_coefficients[2]
         maxima = analysis.modulus_maxima[2]
@@ -419,9 +486,7 @@ class WaveletDetector(BasePQRSTDetector):
                 lo = int(np.searchsorted(maxima, current, side="right"))
                 hi = int(np.searchsorted(maxima, current + gap, side="right"))
             pool = maxima[lo:hi]
-            pool = [
-                int(p) for p in pool if abs(w2[p]) >= self.qrs_wave_fraction * reference
-            ]
+            pool = [int(p) for p in pool if abs(w2[p]) >= threshold]
             if not pool or abs(pool[0 if direction > 0 else -1] - start) > limit:
                 return current
             current = pool[0] if direction > 0 else pool[-1]
@@ -440,13 +505,20 @@ class WaveletDetector(BasePQRSTDetector):
         high = beat.qrs_offset + min(
             _samples(self.t_window_max_s), int(self.t_window_rr_fraction * gap)
         )
-        high = min(high, analysis.n_samples)
+        high = min(max(high, 0), analysis.n_samples)
+        low = min(max(low, 0), analysis.n_samples)
+        interval = (
+            beat.qrs_offset,
+            following.qrs_onset
+            if following is not None
+            else beat.qrs_offset + _samples(0.6),
+        )
         wave = self._delineate_wave(
             analysis,
-            beat,
+            interval,
             low,
             high,
-            self.t_amplitude_fraction,
+            self.t_rms_factor,
             self.t_onset_fraction,
             self.t_offset_fraction,
         )
@@ -467,13 +539,18 @@ class WaveletDetector(BasePQRSTDetector):
                 else previous.qrs_offset + _samples(self.t_window_start_s)
             )
         low = max(beat.qrs_onset - _samples(self.p_window_start_s), floor, 0)
-        high = beat.qrs_onset - _samples(self.p_window_end_s)
+        high = min(beat.qrs_onset - _samples(self.p_window_end_s), analysis.n_samples)
+        low = min(max(low, 0), analysis.n_samples)
+        interval = (
+            beats[index - 1].qrs_offset if index > 0 else 0,
+            beat.qrs_onset,
+        )
         wave = self._delineate_wave(
             analysis,
-            beat,
+            interval,
             low,
             high,
-            self.p_amplitude_fraction,
+            self.p_rms_factor,
             self.p_onset_fraction,
             self.p_offset_fraction,
         )
@@ -484,31 +561,25 @@ class WaveletDetector(BasePQRSTDetector):
     def _delineate_wave(
         self,
         analysis: _Analysis,
-        beat: _Beat,
+        interval: tuple[int, int],
         low: int,
         high: int,
-        amplitude_fraction: float,
+        rms_factor: float,
         onset_fraction: float,
         offset_fraction: float,
     ) -> _Wave | None:
         if high - low < _samples(0.05):
             return None
         for scale in _WAVE_SCALES:
-            qrs_modulus = float(
-                np.max(
-                    np.abs(
-                        analysis.wavelet_coefficients[scale][
-                            beat.qrs_onset : beat.qrs_offset + 1
-                        ]
-                    )
-                )
+            threshold = rms_factor * _interval_rms(
+                analysis.wavelet_coefficients[scale], *interval
             )
             wave = self._wave_at_scale(
                 analysis,
                 scale,
                 low,
                 high,
-                amplitude_fraction * qrs_modulus,
+                threshold,
                 onset_fraction,
                 offset_fraction,
             )
@@ -540,17 +611,13 @@ class WaveletDetector(BasePQRSTDetector):
         signs = np.sign(coefficients[significant])
         moduli = np.abs(coefficients[significant])
         pair_max = _samples(self.wave_pair_max_s)
-        best, best_score = None, 0.0
-        for i in range(len(significant) - 1):
-            close = significant[i + 1] - significant[i] <= pair_max
-            if (
-                signs[i] != signs[i + 1]
-                and close
-                and moduli[i] + moduli[i + 1] > best_score
-            ):
-                best, best_score = i, moduli[i] + moduli[i + 1]
-        if best is None:
+        distances = np.diff(significant)
+        scores = moduli[:-1] + moduli[1:]
+        valid_pairs = (signs[:-1] != signs[1:]) & (distances <= pair_max)
+        if not np.any(valid_pairs):
             return None
+        eligible_scores = np.where(valid_pairs, scores, -np.inf)
+        best = int(np.argmax(eligible_scores))
 
         chain_gap = _samples(self.wave_chain_gap_s)
         first, last = best, best + 1

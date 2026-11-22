@@ -10,6 +10,7 @@ class DetectionResult:
     annotation: ECGAnnotation
     runtime_s: float
     params: dict[str, Any]
+    stage_runtimes_s: tuple[tuple[str, float], ...] = ()
 
     def __repr__(self) -> str:
         return (
@@ -24,4 +25,7 @@ class DetectionResult:
             "n_points": len(self.annotation.sample),
             "runtime_ms": self.runtime_s * 1000,
             "params": self.params,
+            "stage_runtimes_ms": {
+                name: runtime_s * 1000 for name, runtime_s in self.stage_runtimes_s
+            },
         }

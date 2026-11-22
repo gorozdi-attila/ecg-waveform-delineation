@@ -4,11 +4,7 @@ from .denoise import (
     wavelet_denoise,
 )
 from .filter import (
-    bessel_filter,
-    butterworth_filter,
-    chebyshev1_filter,
-    chebyshev2_filter,
-    elliptic_filter,
+    butter_filter,
     median_baseline_filter,
     notch_filter,
 )
@@ -22,21 +18,21 @@ from .preprocessor import (
     build_pipeline,
     register_step,
 )
+from .resampling import (
+    resample,
+)
 
 __all__ = (
     "STEP_REGISTRY",
     "Preprocessor",
     "apply_pipeline",
-    "bessel_filter",
     "build_pipeline",
-    "butterworth_filter",
-    "chebyshev1_filter",
-    "chebyshev2_filter",
-    "elliptic_filter",
+    "butter_filter",
     "median_baseline_filter",
     "median_smooth",
     "notch_filter",
     "register_step",
+    "resample",
     "savgol_smooth",
     "wavelet_denoise",
     "z_score_normalize",

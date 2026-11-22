@@ -1,0 +1,35 @@
+experiment:
+  name: mitdb_r_peak_comparison
+  description: Pan-Tompkins++ vs wavelet detector, R peaks
+  seed: 0
+dataset:
+  name: mitdb
+  annotation_extension: atr
+  mapper: mapper/annotation_labels.yaml
+  exclude_records:
+  - '102'
+  - '104'
+  - '107'
+  - '217'
+  leads:
+  - MLII
+preprocessing:
+  file: preprocessing/preprocessing_pipeline.yaml
+methods:
+  pan_tompkins_plus_plus:
+    stages:
+    - name: pan_tompkins_plus_plus
+      params:
+        low_cutoff: 5.0
+        high_cutoff: 18.0
+        order: 4
+  wavelet:
+    stages:
+    - wavelet
+evaluation:
+  fiducials:
+  - R_PEAK
+  tolerance_ms: 50
+  restrict_to_annotated_region: true
+  skip_first_s: 0
+  bootstrap_samples: 1000

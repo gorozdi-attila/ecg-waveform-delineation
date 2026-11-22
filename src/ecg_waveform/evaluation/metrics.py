@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from ecg_waveform.core import ECGAnnotation, ECGSignal, Fiducials
-from ecg_waveform.core.entities import _as_symbols
+from ecg_waveform.core.entities import as_symbols
 
 
 @dataclass(frozen=True, eq=False)
@@ -95,18 +95,21 @@ def match_points(
     predicted = np.asarray(predicted, dtype=np.int64)
     empty = np.empty(0, dtype=np.int64)
 
+    if len(predicted) > 1 and np.any(np.diff(predicted) < 0):
+        raise ValueError("predicted must be sorted in ascending order")
+
     if len(reference) == 0 or len(predicted) == 0:
         return MatchResult(empty, empty, len(reference), len(predicted))
 
-    lo = np.searchsorted(predicted, reference - tolerance_samples, side="left")
-    hi = np.searchsorted(predicted, reference + tolerance_samples, side="right")
-    counts = hi - lo
+    low = np.searchsorted(predicted, reference - tolerance_samples, side="left")
+    high = np.searchsorted(predicted, reference + tolerance_samples, side="right")
+    counts = high - low
     if counts.sum() == 0:
         return MatchResult(empty, empty, len(reference), len(predicted))
 
     ref_idx = np.repeat(np.arange(len(reference)), counts)
     offsets = np.arange(counts.sum()) - np.repeat(np.cumsum(counts) - counts, counts)
-    pred_idx = np.repeat(lo, counts) + offsets
+    pred_idx = np.repeat(low, counts) + offsets
     dist = np.abs(predicted[pred_idx] - reference[ref_idx])
 
     order = np.lexsort((pred_idx, ref_idx, dist))
@@ -135,14 +138,24 @@ def match_points(
     )
 
 
+def _clip(annotation: ECGAnnotation, low: int, high: int) -> ECGAnnotation:
+    mask = (annotation.sample >= low) & (annotation.sample < high)
+
+    return ECGAnnotation(
+        symbol=annotation.symbol[mask],
+        sample=annotation.sample[mask],
+    )
+
+
 def compute_metrics(
     signal: ECGSignal,
     reference: ECGAnnotation,
     predicted: ECGAnnotation,
     symbol: Fiducials | str,
     tolerance_ms: float = 50.0,
+    region: tuple[int, int] | None = None,
 ) -> EvaluationMetrics:
-    (symbol_value,) = _as_symbols(symbol)
+    (symbol_value,) = as_symbols(symbol)
     if tolerance_ms < 0:
         raise ValueError(f"tolerance_ms must be non-negative, got {tolerance_ms}")
 
@@ -150,6 +163,11 @@ def compute_metrics(
     predicted = predicted.filter(symbol_value)
 
     tolerance_samples = round(tolerance_ms / 1000 * signal.sample_rate)
+
+    if region is not None:
+        start, end = region
+        reference = _clip(reference, start, end)
+        predicted = _clip(predicted, start - tolerance_samples, end + tolerance_samples)
 
     match = match_points(
         reference.sample,

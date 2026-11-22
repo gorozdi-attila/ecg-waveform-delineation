@@ -1,3 +1,5 @@
+import logging
+import re
 from collections.abc import Callable
 from pathlib import Path
 
@@ -9,6 +11,8 @@ from ecg_waveform.core import ECGAnnotation, ECGRecord, ECGSignal
 
 from .base_loader import BaseDataLoader
 from .mapper import FiducialMapper
+
+logger = logging.getLogger(__name__)
 
 AnnotationExtension = (
     str | dict[int | str, str] | Callable[[int, str | None], str | None] | None
@@ -28,7 +32,31 @@ class WFDBLoader(BaseDataLoader):
         self.symbol_mapper = symbol_mapper
 
     def list_records(self) -> list[str]:
-        return wfdb.get_record_list(self.dataset_name)
+        root = Path(self.dataset_root)
+
+        records_file = root / "RECORDS"
+        if records_file.is_file():
+            return [
+                line.strip()
+                for line in records_file.read_text().splitlines()
+                if line.strip()
+            ]
+
+        names = [
+            p.relative_to(root).with_suffix("").as_posix() for p in root.rglob("*.hea")
+        ]
+        if names:
+            return sorted(
+                names,
+                key=lambda name: [
+                    int(t) if t.isdigit() else t for t in re.split(r"(\d+)", name)
+                ],
+            )
+
+        raise FileNotFoundError(
+            f"No records found in {root}. Download the dataset first "
+            "(scripts/download_database.py)."
+        )
 
     def _resolve_extension(self, channel: int, lead_name: str | None) -> str | None:
         match self.annotation_extension:
@@ -72,7 +100,14 @@ class WFDBLoader(BaseDataLoader):
         annotation = ECGAnnotation(symbol=symbol, sample=sample)
 
         if self.symbol_mapper is not None:
-            annotation = self.symbol_mapper.translate(annotation)
+            annotation, report = self.symbol_mapper.translate_with_report(annotation)
+            if report.n_orphan_boundaries:
+                logger.warning(
+                    "%s.%s: dropped %d onset/offset markers without an adjacent peak",
+                    record_path.name,
+                    extension,
+                    report.n_orphan_boundaries,
+                )
 
         return annotation
 

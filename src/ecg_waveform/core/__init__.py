@@ -1,5 +1,12 @@
 from .configurable import Configurable
-from .entities import ECGAnnotation, ECGRecord, ECGSignal, Fiducials
+from .entities import (
+    ECGAnnotation,
+    ECGRecord,
+    ECGSignal,
+    Fiducials,
+    as_symbols,
+    parse_fiducial,
+)
 from .registry import Registry
 
 __all__ = [
@@ -8,5 +15,7 @@ __all__ = [
     "ECGRecord",
     "ECGSignal",
     "Fiducials",
-    "Registry"
+    "Registry",
+    "as_symbols",
+    "parse_fiducial",
 ]

@@ -1,7 +1,7 @@
 import pandas as pd
 from matplotlib.figure import Figure
 
-from ecg_waveform.config import FIGURES_DIR, ensure_directories
+from ecg_waveform.config import FIGURES_DIR, TABLES_DIR, ensure_directories
 from ecg_waveform.visualization import set_style
 
 
@@ -32,3 +32,8 @@ def compare_tables(tables: list[pd.DataFrame], names: list[str]) -> pd.DataFrame
     )
 
     return comparison
+
+
+def save_table(table: pd.DataFrame, filename: str) -> None:
+    path = TABLES_DIR / filename
+    table.to_csv(path, index=False)

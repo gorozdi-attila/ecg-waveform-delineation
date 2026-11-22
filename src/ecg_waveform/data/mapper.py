@@ -45,6 +45,14 @@ WAVE_OFFSET: dict[str, Fiducials] = {
 
 
 @dataclass(frozen=True, slots=True)
+class MappingReport:
+    n_input: int
+    n_kept: int
+    n_ignored: int
+    n_orphan_boundaries: int
+
+
+@dataclass(frozen=True, slots=True)
 class FiducialMapper:
     symbol_to_fiducial: dict[str, Fiducials | GenericMarker] = field(
         default_factory=dict
@@ -56,67 +64,80 @@ class FiducialMapper:
             per_fiducial[fiducial.value] = per_fiducial.get(fiducial.value, 0) + 1
 
         return (
-            f"AnnotationSymbolMapper(n_symbols={len(self.symbol_to_fiducial)}, "
+            f"FiducialMapper(n_symbols={len(self.symbol_to_fiducial)}, "
             f"per_fiducial={per_fiducial})"
         )
 
     def __len__(self) -> int:
         return len(self.symbol_to_fiducial)
 
-    @staticmethod
-    def _nearest_wave(
-        resolved: list[Fiducials | None], idx: int, direction: int
-    ) -> str | None:
-        i = idx + direction
-        n = len(resolved)
-        while 0 <= i < n:
-            fiducial = resolved[i]
-            if fiducial is not None:
-                return PEAK_TO_WAVE.get(fiducial)
-            i += direction
-        return None
-
     def translate(self, annotation: ECGAnnotation) -> ECGAnnotation:
-        if len(annotation) == 0:
-            return annotation
+        return self.translate_with_report(annotation)[0]
 
-        raw_symbols = [str(s) for s in annotation.symbol]
-        n = len(raw_symbols)
-        resolved: list[Fiducials | None] = [None] * n
+    def translate_with_report(
+        self, annotation: ECGAnnotation
+    ) -> tuple[ECGAnnotation, "MappingReport"]:
+        n = len(annotation)
+        if n == 0:
+            return annotation, MappingReport(0, 0, 0, 0)
 
-        for idx, raw_symbol in enumerate(raw_symbols):
-            mapped = self.symbol_to_fiducial.get(raw_symbol)
-            if isinstance(mapped, Fiducials):
-                resolved[idx] = mapped
+        kinds = [self.symbol_to_fiducial.get(str(s)) for s in annotation.symbol]
+        relevant = [i for i, kind in enumerate(kinds) if kind is not None]
 
-        for idx, raw_symbol in enumerate(raw_symbols):
-            marker = self.symbol_to_fiducial.get(raw_symbol)
+        resolved: dict[int, Fiducials] = {}
+        n_orphans = 0
 
-            if marker is GenericMarker.ONSET:
-                wave = self._nearest_wave(resolved, idx, direction=1)
-                if wave is not None:
+        for pos, idx in enumerate(relevant):
+            kind = kinds[idx]
+
+            if isinstance(kind, Fiducials):
+                resolved[idx] = kind
+            elif kind is GenericMarker.ONSET:
+                neighbour = (
+                    kinds[relevant[pos + 1]] if pos + 1 < len(relevant) else None
+                )
+                wave = (
+                    PEAK_TO_WAVE.get(neighbour)
+                    if isinstance(neighbour, Fiducials)
+                    else None
+                )
+                if wave is None:
+                    n_orphans += 1
+                else:
                     resolved[idx] = WAVE_ONSET[wave]
-            elif marker is GenericMarker.OFFSET:
-                wave = self._nearest_wave(resolved, idx, direction=-1)
-                if wave is not None:
+            elif kind is GenericMarker.OFFSET:
+                neighbour = kinds[relevant[pos - 1]] if pos > 0 else None
+                wave = (
+                    PEAK_TO_WAVE.get(neighbour)
+                    if isinstance(neighbour, Fiducials)
+                    else None
+                )
+                if wave is None:
+                    n_orphans += 1
+                else:
                     resolved[idx] = WAVE_OFFSET[wave]
 
-        translated_symbols: list[str] = []
-        kept_indices: list[int] = []
-        for idx, fiducial in enumerate(resolved):
-            if fiducial is not None:
-                translated_symbols.append(fiducial.value)
-                kept_indices.append(idx)
+        kept = sorted(resolved)
+        report = MappingReport(
+            n_input=n,
+            n_kept=len(kept),
+            n_ignored=n - len(relevant),
+            n_orphan_boundaries=n_orphans,
+        )
 
-        if not kept_indices:
-            return ECGAnnotation(
+        if not kept:
+            empty = ECGAnnotation(
                 symbol=np.array([], dtype=str),
                 sample=np.array([], dtype=annotation.sample.dtype),
             )
+            return empty, report
 
-        return ECGAnnotation(
-            symbol=np.array(translated_symbols, dtype=str),
-            sample=annotation.sample[np.array(kept_indices, dtype=np.int64)],
+        return (
+            ECGAnnotation(
+                symbol=np.array([resolved[i].value for i in kept], dtype=str),
+                sample=annotation.sample[np.array(kept, dtype=np.int64)],
+            ),
+            report,
         )
 
     def __call__(self, annotation: ECGAnnotation) -> ECGAnnotation:
@@ -151,5 +172,7 @@ class FiducialMapper:
         return cls(symbol_to_fiducial=symbol_to_fiducial)
 
     @classmethod
-    def from_yaml(cls, filename: str = "annotation_labels.yaml") -> "FiducialMapper":
+    def from_yaml(
+        cls, filename: str = "mapper/annotation_labels.yaml"
+    ) -> "FiducialMapper":
         return cls.from_dict(load_yaml(filename))

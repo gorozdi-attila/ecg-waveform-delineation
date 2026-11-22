@@ -83,6 +83,11 @@ venv\Scripts\activate
 pip install -e .
 ```
 
+### Setup developer environment
+```bash
+pip install -e ".[dev]"
+```
+
 ### Dependencies
 
 See `pyproject.toml` for the complete dependency list.
@@ -114,7 +119,7 @@ python scripts/download_database.py mitdb
 python scripts/download_database.py ludb
 ```
 
-This downloads the records into the `data/mitbih/` and `data/ludb/` folders using the `wfdb` package.
+This downloads the records into the `data/mitdb/` and `data/ludb/` folders using the `wfdb` package.
 
 ## Planned Evaluation
  
@@ -128,6 +133,7 @@ The following metrics will be used to assess the accuracy of heartbeat and wavef
 - **Positive Predictive Value (PPV)** / **Precision**
 - **F1 Score**
 - **Detection Error Rate (DER)**
+
 ### Localization Accuracy
  
 To evaluate the temporal precision of detected fiducial points, the following metric will be used:
@@ -141,6 +147,36 @@ Detailed quantitative results, summary tables, and visualizations will be genera
 ## Evaluation Protocol
  
 All methods are evaluated under identical preprocessing and sampling conditions. Train/test splits (for ML methods) follow record-wise separation to avoid patient leakage.
+
+## Run an experiment
+
+```bash
+python scripts/experiment_runner.py <config>
+```
+
+Results are written to `results/experiments/<name>/`:
+
+| file | content |
+|---|---|
+| `metrics.csv` | one row per record x lead x method x fiducial (TP/FP/FN, Se, PPV, F1, timing error) |
+| `summary.csv` | per method x fiducial: micro/macro Se/PPV/F1, bootstrap CI over records, pooled timing error |
+| `runtimes.csv` | pipeline runtime per record x lead x method |
+| `skipped.csv`, `failures.csv` | everything that was *not* evaluated, and why |
+
+### Experiment configuration
+
+See `configs/experiments/*.yaml`. Sections: `experiment`, `dataset`, `preprocessing`,
+`methods`, `evaluation`, `output`. Unknown keys are errors.
+
+* **methods** are pipelines of registered stages (`stages: [pan_tompkins_plus_plus, windowed]`),
+  optionally `seeded: [R_PEAK]` (an *oracle*: reference R peaks are given to the delineator,
+  which isolates delineation error from detection error), or per-fiducial `assign:`.
+  A method can override the experiment-wide `preprocessing` (ablations).
+* **evaluation** uses one protocol for all methods: the evaluation region is the annotated span
+  of each record (detections in unannotated parts are not false positives), tolerances are
+  configured per fiducial, and confidence intervals resample *records*, not beats.
+* **dataset.split** (`development` / `test` record lists) with `evaluate_on` supports tuning
+  parameters on development records only.
 
 ## References
 

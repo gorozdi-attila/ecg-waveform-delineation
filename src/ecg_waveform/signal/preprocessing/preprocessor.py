@@ -11,17 +11,14 @@ from .denoise import (
     wavelet_denoise,
 )
 from .filter import (
-    bessel_filter,
-    butterworth_filter,
-    chebyshev1_filter,
-    chebyshev2_filter,
-    elliptic_filter,
+    butter_filter,
     median_baseline_filter,
     notch_filter,
 )
 from .normalize import (
     z_score_normalize,
 )
+from .resampling import resample
 
 PreprocessingStep = Callable[[ECGSignal], ECGSignal]
 
@@ -30,14 +27,11 @@ STEP_REGISTRY: dict[str, Callable[..., ECGSignal]] = {
     "median_smooth": median_smooth,
     "savgol_smooth": savgol_smooth,
     "wavelet_denoise": wavelet_denoise,
-    "bessel_filter": bessel_filter,
-    "butterworth_filter": butterworth_filter,
-    "chebyshev1_filter": chebyshev1_filter,
-    "chebyshev2_filter": chebyshev2_filter,
-    "elliptic_filter": elliptic_filter,
+    "butter_filter": butter_filter,
     "median_baseline_filter": median_baseline_filter,
     "notch_filter": notch_filter,
     "z_score_normalize": z_score_normalize,
+    "resample": resample,
 }
 
 

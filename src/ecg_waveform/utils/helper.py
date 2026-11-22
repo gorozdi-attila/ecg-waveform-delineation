@@ -54,7 +54,7 @@ def compute_baseline(
         raise ValueError("window1_ms must be positive.")
     if window2_ms <= 0:
         raise ValueError("window2_ms must be positive.")
-    
+
     window1 = int((window1_ms / 1000) * signal.sample_rate)
     window2 = int((window2_ms / 1000) * signal.sample_rate)
 

@@ -6,7 +6,7 @@ _ENV_ROOT = "ECG_WAVEFORM_ROOT"
 
 def _project_root() -> Path:
     env = os.environ.get(_ENV_ROOT)
-    
+
     if env:
         return Path(env).expanduser().resolve()
 
@@ -25,15 +25,15 @@ DATA_DIR: Path = PROJECT_ROOT / "data"
 
 RESULTS_DIR: Path = PROJECT_ROOT / "results"
 FIGURES_DIR: Path = RESULTS_DIR / "figures"
-TABELS_DIR: Path = RESULTS_DIR / "tabels"
+TABLES_DIR: Path = RESULTS_DIR / "tables"
 
 
-DIRECTORIES: tuple[Path] = (
+DIRECTORIES: tuple[Path, ...] = (
     CONFIGS_DIR,
     DATA_DIR,
     RESULTS_DIR,
     FIGURES_DIR,
-    TABELS_DIR,
+    TABLES_DIR,
 )
 
 

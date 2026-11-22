@@ -1,0 +1,50 @@
+{
+  "seed": 0,
+  "python": "3.13.14",
+  "packages": {
+    "numpy": "2.5.4",
+    "scipy": "1.18.1",
+    "pandas": "3.1.0",
+    "PyWavelets": "1.10.0",
+    "wfdb": "4.3.1",
+    "ecg_waveform": "0.1.0"
+  },
+  "preprocessing_steps": [
+    {
+      "name": "median_baseline_filter",
+      "params": {
+        "window1_ms": 200,
+        "window2_ms": 600
+      }
+    },
+    {
+      "name": "notch_filter",
+      "params": {
+        "freq": 60.0,
+        "quality_factor": 30.0
+      }
+    },
+    {
+      "name": "butter_filter",
+      "params": {
+        "low_cutoff": 0.5,
+        "high_cutoff": 40.0,
+        "order": 4
+      }
+    },
+    {
+      "name": "resample",
+      "params": {
+        "new_sample_rate": 250
+      }
+    }
+  ],
+  "method_preprocessing_steps": {
+    "wavelet": null,
+    "ptpp_windowed": null,
+    "oracle_windowed": null,
+    "oracle_cnn": null,
+    "ptpp_cnn": null,
+    "hybrid_qrs_windowed_pt_cnn": null
+  }
+}

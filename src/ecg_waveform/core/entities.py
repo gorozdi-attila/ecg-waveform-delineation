@@ -21,10 +21,29 @@ class Fiducials(str, Enum):
     T_PEAK = "T"
     T_OFFSET = "]"
 
-def _as_symbols(symbols: str | Fiducials | Iterable[str | Fiducials]) -> list[str]:
+
+def parse_fiducial(value: "str | Fiducials") -> Fiducials:
+    """Parse a fiducial from its enum name (``"R_PEAK"``) or its symbol (``"R"``)."""
+    if isinstance(value, Fiducials):
+        return value
+    try:
+        return Fiducials[str(value).upper()]
+    except KeyError:
+        pass
+    try:
+        return Fiducials(str(value))
+    except ValueError:
+        raise ValueError(
+            f"{value!r} is not a fiducial; names: {[f.name for f in Fiducials]}, "
+            f"symbols: {[f.value for f in Fiducials]}"
+        ) from None
+
+
+def as_symbols(symbols: str | Fiducials | Iterable[str | Fiducials]) -> list[str]:
     if isinstance(symbols, (str, Fiducials)):
         symbols = [symbols]
     return [s.value if isinstance(s, Fiducials) else str(s) for s in symbols]
+
 
 def _frozen(array: np.ndarray) -> np.ndarray:
     array = np.asarray(array)
@@ -32,6 +51,7 @@ def _frozen(array: np.ndarray) -> np.ndarray:
         array = array.copy()
         array.flags.writeable = False
     return array
+
 
 @dataclass(frozen=True, eq=False, repr=False)
 class ECGAnnotation:
@@ -89,7 +109,15 @@ class ECGAnnotation:
         return cls(symbol=symbols[order], sample=samples[order])
 
     def filter(self, symbols: str | list[str]) -> "ECGAnnotation":
-        mask = np.isin(self.symbol, _as_symbols(symbols))
+        mask = np.isin(self.symbol, as_symbols(symbols))
+
+        return ECGAnnotation(
+            symbol=self.symbol[mask],
+            sample=self.sample[mask],
+        )
+
+    def filter_out(self, symbols: str | list[str]) -> "ECGAnnotation":
+        mask = ~np.isin(self.symbol, as_symbols(symbols))
 
         return ECGAnnotation(
             symbol=self.symbol[mask],
@@ -103,6 +131,15 @@ class ECGAnnotation:
         order = np.argsort(sample, kind="stable")
 
         return ECGAnnotation(symbol=symbol[order], sample=sample[order])
+
+    def rescale(self, factor: float) -> "ECGAnnotation":
+        """Map sample indices to another sampling rate (``factor = new_fs / old_fs``)."""
+        if factor <= 0:
+            raise ValueError("factor must be positive")
+        if len(self) == 0 or factor == 1:
+            return self
+        sample = np.rint(self.sample * factor).astype(np.int64)
+        return ECGAnnotation(symbol=self.symbol, sample=sample)
 
     def segment(self, start: int, end: int) -> "ECGAnnotation":
         if start < 0 or end < start:
@@ -264,7 +301,7 @@ class ECGRecord:
         return len(self.signals), self.n_samples
 
     @property
-    def lead_names(self) -> list[str | None]:
+    def lead_names(self) -> list[str]:
         return [s.lead_name for s in self.signals]
 
     def get_signal(self, channel: int) -> ECGSignal:
